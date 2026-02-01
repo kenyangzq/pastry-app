@@ -1,5 +1,7 @@
 import React, { useState, useEffect, createContext, useContext } from 'react';
-import { BrowserRouter as Router, Routes, Route, Link, useLocation } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Link, useLocation, useNavigate } from 'react-router-dom';
+import { loadStripe } from '@stripe/stripe-js';
+import { Elements, CardElement, useStripe, useElements } from '@stripe/react-stripe-js';
 import './App.css';
 
 // Context for cart
@@ -16,6 +18,19 @@ const api = {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(order)
+  }).then(res => res.json()),
+
+  // Payment endpoints
+  getStripeConfig: () => fetch(`${API_BASE}/api/payment/config`).then(res => res.json()),
+  createPaymentIntent: (items, customerEmail) => fetch(`${API_BASE}/api/payment/create-payment-intent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items, customerEmail })
+  }).then(res => res.json()),
+  confirmPayment: (data) => fetch(`${API_BASE}/api/payment/confirm-payment`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
   }).then(res => res.json()),
 
   // Admin endpoints
@@ -43,7 +58,31 @@ const api = {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', 'x-admin-key': adminKey },
     body: JSON.stringify({ status })
-  }).then(res => res.json())
+  }).then(res => res.json()),
+
+  // Upload endpoints
+  getUploadConfig: (adminKey) => fetch(`${API_BASE}/api/upload/config`, {
+    headers: { 'x-admin-key': adminKey }
+  }).then(res => res.json()),
+  uploadImage: (adminKey, file) => {
+    const formData = new FormData();
+    formData.append('image', file);
+    return fetch(`${API_BASE}/api/upload`, {
+      method: 'POST',
+      headers: { 'x-admin-key': adminKey },
+      body: formData
+    }).then(res => res.json());
+  }
+};
+
+// Initialize Stripe
+let stripePromise = null;
+const getStripe = async () => {
+  if (!stripePromise) {
+    const { publishableKey } = await api.getStripeConfig();
+    stripePromise = loadStripe(publishableKey);
+  }
+  return stripePromise;
 };
 
 // Header Component
@@ -78,6 +117,7 @@ function Header() {
 // Product Card Component
 function ProductCard({ item, onAddToCart }) {
   const [adding, setAdding] = useState(false);
+  const isSoldOut = item.quantity === 0;
 
   const handleAdd = () => {
     setAdding(true);
@@ -86,24 +126,27 @@ function ProductCard({ item, onAddToCart }) {
   };
 
   return (
-    <div className="product-card">
+    <div className={`product-card ${isSoldOut ? 'sold-out' : ''}`}>
       <div className="product-image">
         <img src={item.imageUrl || 'https://via.placeholder.com/300x200?text=Pastry'} alt={item.name} />
         <span className="product-category">{item.category}</span>
+        {isSoldOut && <div className="sold-out-overlay"><span>Sold Out</span></div>}
       </div>
       <div className="product-info">
         <h3>{item.name}</h3>
         <p className="product-description">{item.description}</p>
         <div className="product-footer">
           <span className="product-price">${item.price.toFixed(2)}</span>
-          <span className="product-stock">{item.quantity} left</span>
+          <span className={`product-stock ${isSoldOut ? 'out' : ''}`}>
+            {isSoldOut ? 'Sold Out' : `${item.quantity} left`}
+          </span>
         </div>
         <button
-          className={`add-to-cart-btn ${adding ? 'adding' : ''}`}
+          className={`add-to-cart-btn ${adding ? 'adding' : ''} ${isSoldOut ? 'disabled' : ''}`}
           onClick={handleAdd}
-          disabled={item.quantity === 0}
+          disabled={isSoldOut}
         >
-          {item.quantity === 0 ? 'Out of Stock' : adding ? 'Added!' : 'Add to Cart'}
+          {isSoldOut ? 'Sold Out' : adding ? 'Added!' : 'Add to Cart'}
         </button>
       </div>
     </div>
@@ -117,10 +160,6 @@ function MenuPage() {
   const [filter, setFilter] = useState('All');
   const { addToCart } = useCart();
 
-  useEffect(() => {
-    loadInventory();
-  }, []);
-
   const loadInventory = async () => {
     try {
       const data = await api.getInventory();
@@ -131,6 +170,29 @@ function MenuPage() {
       setLoading(false);
     }
   };
+
+  // Refresh inventory when page becomes visible (e.g., after placing order)
+  useEffect(() => {
+    loadInventory();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        loadInventory();
+      }
+    };
+
+    const handleFocus = () => {
+      loadInventory();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, []);
 
   const categories = ['All', ...new Set(inventory.map(item => item.category))];
   const filteredItems = filter === 'All'
@@ -173,7 +235,118 @@ function MenuPage() {
   );
 }
 
-// Cart Page
+// Stripe Checkout Form Component
+function CheckoutForm({ customerInfo, total, onSuccess, onError }) {
+  const stripe = useStripe();
+  const elements = useElements();
+  const { cart, clearCart } = useCart();
+  const [processing, setProcessing] = useState(false);
+  const [cardError, setCardError] = useState('');
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+
+    if (!stripe || !elements) {
+      return;
+    }
+
+    setProcessing(true);
+    setCardError('');
+
+    try {
+      // Create payment intent
+      const paymentIntentData = await api.createPaymentIntent(
+        cart.map(item => ({ id: item.id, quantity: item.quantity })),
+        customerInfo.email
+      );
+
+      if (paymentIntentData.error) {
+        throw new Error(paymentIntentData.error);
+      }
+
+      // Confirm payment with Stripe
+      const { error, paymentIntent } = await stripe.confirmCardPayment(
+        paymentIntentData.clientSecret,
+        {
+          payment_method: {
+            card: elements.getElement(CardElement),
+            billing_details: {
+              name: customerInfo.name,
+              email: customerInfo.email || undefined,
+              phone: customerInfo.phone || undefined,
+            },
+          },
+        }
+      );
+
+      if (error) {
+        throw new Error(error.message);
+      }
+
+      if (paymentIntent.status === 'succeeded') {
+        // Confirm payment on backend and create order
+        const order = await api.confirmPayment({
+          paymentIntentId: paymentIntent.id,
+          customerName: customerInfo.name,
+          customerEmail: customerInfo.email,
+          customerPhone: customerInfo.phone,
+        });
+
+        if (order.error) {
+          throw new Error(order.error);
+        }
+
+        clearCart();
+        onSuccess(order);
+      }
+    } catch (err) {
+      setCardError(err.message);
+      onError(err.message);
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const cardElementOptions = {
+    style: {
+      base: {
+        fontSize: '16px',
+        color: '#1f2937',
+        '::placeholder': {
+          color: '#9ca3af',
+        },
+      },
+      invalid: {
+        color: '#ef4444',
+      },
+    },
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="stripe-form">
+      <div className="card-element-container">
+        <label>Card Details</label>
+        <CardElement options={cardElementOptions} />
+      </div>
+
+      {cardError && <p className="error-message">{cardError}</p>}
+
+      <button
+        type="submit"
+        className="btn-primary checkout-btn"
+        disabled={!stripe || processing}
+      >
+        {processing ? 'Processing...' : `Pay $${total.toFixed(2)}`}
+      </button>
+
+      <p className="secure-payment">
+        🔒 Secure payment powered by Stripe
+      </p>
+    </form>
+  );
+}
+
+// Cart Page with Stripe Integration
 function CartPage() {
   const { cart, updateQuantity, removeFromCart, clearCart } = useCart();
   const [customerInfo, setCustomerInfo] = useState({
@@ -183,15 +356,42 @@ function CartPage() {
   });
   const [orderPlaced, setOrderPlaced] = useState(false);
   const [orderDetails, setOrderDetails] = useState(null);
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [showPayment, setShowPayment] = useState(false);
+  const [stripeLoaded, setStripeLoaded] = useState(false);
+  const [stripeInstance, setStripeInstance] = useState(null);
+  const [submittingPayLater, setSubmittingPayLater] = useState(false);
 
   const total = cart.reduce((sum, item) => sum + item.price * item.quantity, 0);
 
-  const handleSubmit = async (e) => {
+  useEffect(() => {
+    // Pre-load Stripe
+    getStripe().then(stripe => {
+      setStripeInstance(stripe);
+      setStripeLoaded(true);
+    }).catch(() => {
+      // Stripe failed to load, that's ok - pay later option still works
+      setStripeLoaded(true);
+    });
+  }, []);
+
+  const handleProceedToPayment = (e) => {
     e.preventDefault();
+    if (!customerInfo.name) {
+      setError('Please enter your name');
+      return;
+    }
     setError('');
-    setSubmitting(true);
+    setShowPayment(true);
+  };
+
+  const handlePayLater = async () => {
+    if (!customerInfo.name) {
+      setError('Please enter your name');
+      return;
+    }
+    setError('');
+    setSubmittingPayLater(true);
 
     try {
       const order = await api.createOrder({
@@ -204,15 +404,24 @@ function CartPage() {
       if (order.error) {
         setError(order.error);
       } else {
+        clearCart();
         setOrderDetails(order);
         setOrderPlaced(true);
-        clearCart();
       }
     } catch (err) {
       setError('Failed to place order. Please try again.');
     } finally {
-      setSubmitting(false);
+      setSubmittingPayLater(false);
     }
+  };
+
+  const handlePaymentSuccess = (order) => {
+    setOrderDetails(order);
+    setOrderPlaced(true);
+  };
+
+  const handlePaymentError = (errorMessage) => {
+    setError(errorMessage);
   };
 
   if (orderPlaced) {
@@ -220,10 +429,11 @@ function CartPage() {
       <div className="cart-page">
         <div className="order-success">
           <div className="success-icon">✓</div>
-          <h2>Order Placed Successfully!</h2>
+          <h2>Payment Successful!</h2>
           <p>Thank you, {orderDetails.customerName}!</p>
           <p className="order-id">Order ID: {orderDetails.id}</p>
-          <p>Total: ${orderDetails.totalAmount.toFixed(2)}</p>
+          <p>Total Paid: ${orderDetails.totalAmount.toFixed(2)}</p>
+          <p className="payment-confirmed">💳 Payment confirmed</p>
           <Link to="/" className="btn-primary">Continue Shopping</Link>
         </div>
       </div>
@@ -277,34 +487,84 @@ function CartPage() {
             <span>${total.toFixed(2)}</span>
           </div>
 
-          <form onSubmit={handleSubmit} className="checkout-form">
-            <h3>Customer Information</h3>
-            <input
-              type="text"
-              placeholder="Your Name *"
-              value={customerInfo.name}
-              onChange={e => setCustomerInfo({...customerInfo, name: e.target.value})}
-              required
-            />
-            <input
-              type="email"
-              placeholder="Email"
-              value={customerInfo.email}
-              onChange={e => setCustomerInfo({...customerInfo, email: e.target.value})}
-            />
-            <input
-              type="tel"
-              placeholder="Phone"
-              value={customerInfo.phone}
-              onChange={e => setCustomerInfo({...customerInfo, phone: e.target.value})}
-            />
+          {!showPayment ? (
+            <form onSubmit={handleProceedToPayment} className="checkout-form">
+              <h3>Customer Information</h3>
+              <input
+                type="text"
+                placeholder="Your Name *"
+                value={customerInfo.name}
+                onChange={e => setCustomerInfo({...customerInfo, name: e.target.value})}
+                required
+              />
+              <input
+                type="email"
+                placeholder="Email (for receipt)"
+                value={customerInfo.email}
+                onChange={e => setCustomerInfo({...customerInfo, email: e.target.value})}
+              />
+              <input
+                type="tel"
+                placeholder="Phone"
+                value={customerInfo.phone}
+                onChange={e => setCustomerInfo({...customerInfo, phone: e.target.value})}
+              />
 
-            {error && <p className="error-message">{error}</p>}
+              {error && <p className="error-message">{error}</p>}
 
-            <button type="submit" className="btn-primary checkout-btn" disabled={submitting}>
-              {submitting ? 'Placing Order...' : 'Place Order'}
-            </button>
-          </form>
+              <button type="submit" className="btn-primary checkout-btn">
+                Pay with Card
+              </button>
+
+              <div className="payment-divider">
+                <span>or</span>
+              </div>
+
+              <button
+                type="button"
+                className="btn-secondary checkout-btn"
+                onClick={handlePayLater}
+                disabled={submittingPayLater}
+              >
+                {submittingPayLater ? 'Placing Order...' : 'Pay at Pickup'}
+              </button>
+            </form>
+          ) : (
+            <div className="payment-section">
+              <h3>Payment Details</h3>
+              <div className="customer-summary">
+                <p><strong>Name:</strong> {customerInfo.name}</p>
+                {customerInfo.email && <p><strong>Email:</strong> {customerInfo.email}</p>}
+                <button
+                  className="btn-link"
+                  onClick={() => setShowPayment(false)}
+                >
+                  Edit Info
+                </button>
+              </div>
+
+              {stripeLoaded && stripeInstance ? (
+                <Elements stripe={stripeInstance}>
+                  <CheckoutForm
+                    customerInfo={customerInfo}
+                    total={total}
+                    onSuccess={handlePaymentSuccess}
+                    onError={handlePaymentError}
+                  />
+                </Elements>
+              ) : (
+                <div className="loading-payment">Loading payment form...</div>
+              )}
+
+              {error && <p className="error-message">{error}</p>}
+            </div>
+          )}
+
+          {/* Test card info */}
+          <div className="test-card-info">
+            <p><strong>Test Card:</strong> 4242 4242 4242 4242</p>
+            <p>Exp: Any future date | CVC: Any 3 digits</p>
+          </div>
         </div>
       </div>
     </div>
@@ -323,6 +583,8 @@ function AdminPage() {
   const [formData, setFormData] = useState({
     name: '', description: '', price: '', quantity: '', category: '', imageUrl: ''
   });
+  const [uploadEnabled, setUploadEnabled] = useState(false);
+  const [uploading, setUploading] = useState(false);
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -335,9 +597,39 @@ function AdminPage() {
         setAuthenticated(true);
         setInventory(data);
         loadOrders();
+        // Check if image upload is enabled
+        checkUploadConfig();
       }
     } catch (err) {
       alert('Authentication failed');
+    }
+  };
+
+  const checkUploadConfig = async () => {
+    try {
+      const config = await api.getUploadConfig(adminKey);
+      setUploadEnabled(config.uploadEnabled);
+    } catch (err) {
+      setUploadEnabled(false);
+    }
+  };
+
+  const handleImageUpload = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    setUploading(true);
+    try {
+      const result = await api.uploadImage(adminKey, file);
+      if (result.imageUrl) {
+        setFormData({ ...formData, imageUrl: result.imageUrl });
+      } else if (result.error) {
+        alert(result.error);
+      }
+    } catch (err) {
+      alert('Failed to upload image');
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -393,6 +685,9 @@ function AdminPage() {
     setShowForm(true);
   };
 
+  // Check if in development mode
+  const isDevelopment = process.env.NODE_ENV === 'development' || window.location.hostname === 'localhost';
+
   if (!authenticated) {
     return (
       <div className="admin-page">
@@ -408,7 +703,7 @@ function AdminPage() {
             />
             <button type="submit" className="btn-primary">Login</button>
           </form>
-          <p className="hint">Default key: admin123</p>
+          {isDevelopment && <p className="hint">Dev mode - Default key: admin123</p>}
         </div>
       </div>
     );
@@ -488,12 +783,35 @@ function AdminPage() {
                     onChange={e => setFormData({...formData, category: e.target.value})}
                     required
                   />
-                  <input
-                    type="url"
-                    placeholder="Image URL"
-                    value={formData.imageUrl}
-                    onChange={e => setFormData({...formData, imageUrl: e.target.value})}
-                  />
+                  <div className="image-input-group">
+                    <label>Product Image</label>
+                    {uploadEnabled && (
+                      <div className="image-upload">
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={handleImageUpload}
+                          disabled={uploading}
+                          id="image-upload-input"
+                        />
+                        <label htmlFor="image-upload-input" className="btn-secondary upload-btn">
+                          {uploading ? 'Uploading...' : 'Upload Image'}
+                        </label>
+                      </div>
+                    )}
+                    <span className="or-divider">{uploadEnabled ? 'or enter URL:' : 'Enter image URL:'}</span>
+                    <input
+                      type="url"
+                      placeholder="https://example.com/image.jpg"
+                      value={formData.imageUrl}
+                      onChange={e => setFormData({...formData, imageUrl: e.target.value})}
+                    />
+                    {formData.imageUrl && (
+                      <div className="image-preview">
+                        <img src={formData.imageUrl} alt="Preview" />
+                      </div>
+                    )}
+                  </div>
                   <div className="form-actions">
                     <button type="button" className="btn-secondary" onClick={() => setShowForm(false)}>Cancel</button>
                     <button type="submit" className="btn-primary">Save</button>
@@ -541,7 +859,12 @@ function AdminPage() {
                 <div key={order.id} className={`order-card status-${order.status}`}>
                   <div className="order-header">
                     <span className="order-id">Order #{order.id}</span>
-                    <span className={`order-status ${order.status}`}>{order.status}</span>
+                    <div className="order-badges">
+                      {order.paymentStatus === 'paid' && (
+                        <span className="payment-badge paid">💳 Paid</span>
+                      )}
+                      <span className={`order-status ${order.status}`}>{order.status}</span>
+                    </div>
                   </div>
                   <div className="order-details">
                     <p><strong>Customer:</strong> {order.customerName}</p>

@@ -7,6 +7,7 @@
 | 资源组 | PastryApp | West US |
 | App Service | sweet-delights-bakery | West US |
 | Cosmos DB | pastrycosmosdb2026 | West US 2 |
+| Storage Account | pastryimagestorage | West US |
 
 **线上地址**: https://sweet-delights-bakery.azurewebsites.net
 
@@ -84,7 +85,41 @@ az webapp config appsettings set \
     COSMOS_KEY="YOUR_COSMOS_KEY" \
     COSMOS_DATABASE="pastry-db" \
     ADMIN_KEY="YOUR_ADMIN_KEY" \
-    NODE_ENV="production"
+    NODE_ENV="production" \
+    STRIPE_SECRET_KEY="YOUR_STRIPE_SECRET_KEY" \
+    STRIPE_PUBLISHABLE_KEY="YOUR_STRIPE_PUBLISHABLE_KEY" \
+    AZURE_STORAGE_ACCOUNT_NAME="pastryimagestorage" \
+    AZURE_STORAGE_ACCOUNT_KEY="YOUR_STORAGE_KEY" \
+    AZURE_STORAGE_CONTAINER_NAME="images"
+```
+
+## Azure Blob Storage 配置（图片上传）
+
+已创建的 Storage 资源：
+- **账户名**: pastryimagestorage
+- **容器名**: images
+- **Blob 端点**: https://pastryimagestorage.blob.core.windows.net/
+
+### 获取 Storage Key
+
+```bash
+az storage account keys list \
+  --account-name pastryimagestorage \
+  --resource-group PastryApp \
+  --query '[0].value' -o tsv
+```
+
+### 配置 CORS（已配置）
+
+```bash
+az storage cors add \
+  --services b \
+  --methods GET POST PUT DELETE OPTIONS \
+  --origins '*' \
+  --allowed-headers '*' \
+  --exposed-headers '*' \
+  --max-age 3600 \
+  --account-name pastryimagestorage
 ```
 
 ## 查看日志
@@ -106,6 +141,11 @@ az webapp restart --name sweet-delights-bakery --resource-group PastryApp
 ## 本地开发
 
 ```bash
+# 复制环境变量模板
+cp .env.example .env
+
+# 编辑 .env 填入你的配置值
+
 # 启动后端（端口 3001）
 npm run server
 
@@ -115,3 +155,20 @@ cd client && npm start
 # 或同时启动
 npm run dev
 ```
+
+## 功能说明
+
+### 支付功能
+- **Pay with Card**: 使用 Stripe 信用卡支付（需配置 Stripe 密钥）
+- **Pay at Pickup**: 到店付款，无需 Stripe 即可下单
+
+### 图片上传
+- 需要配置 Azure Blob Storage 才能启用图片上传
+- 未配置时，可以手动输入图片 URL
+- 支持的格式：JPEG, PNG, GIF, WebP
+- 最大文件大小：5MB
+
+### 管理后台
+- 访问 `/admin` 进入管理后台
+- 开发模式下会显示默认密钥提示
+- 生产环境不显示任何密钥提示

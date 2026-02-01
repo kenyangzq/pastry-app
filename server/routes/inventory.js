@@ -5,10 +5,10 @@ const db = require('../db');
 // Initialize database connection
 db.initializeCosmosDB();
 
-// GET all available inventory (quantity > 0)
+// GET all inventory (including sold out items)
 router.get('/', async (req, res) => {
   try {
-    const inventory = await db.getInventory();
+    const inventory = await db.getAllInventory();
     res.json(inventory);
   } catch (error) {
     console.error('Error fetching inventory:', error);
